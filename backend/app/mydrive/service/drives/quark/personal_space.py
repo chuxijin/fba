@@ -124,6 +124,8 @@ class QuarkPersonalSpace(ShareableFileSpace):
         parent_id = parent.file_id if parent is not None else self.locator.root_id or '0'
         parent_path = parent.path if parent is not None else self.locator.root_path
         item = await self._client.make_directory(parent_id, name)
+        # 夸克建目录接口只返回 fid，需要补齐名称/父级，否则新建目录的 path 会缺失自身层级
+        item = {**item, 'file_name': name, 'dir': True, 'pdir_fid': parent_id}
         directory = build_quark_file(self.locator, item, parent_path)
         self._files[directory.file_id] = directory
         return directory

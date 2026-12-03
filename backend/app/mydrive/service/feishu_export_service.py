@@ -182,7 +182,17 @@ class MyDriveFeishuExportService:
         """
         config = await MyDriveFeishuExportService.get_config(db, pk=pk)
         values = obj.model_dump(exclude_unset=True)
-        merged = {**{key: getattr(config, key) for key in values}, **values}
+        merged = {
+            'name': config.name,
+            'app_code': config.app_code,
+            'sheet_url': config.sheet_url,
+            'category_type': config.category_type,
+            'root_category_id': config.root_category_id,
+            'sheet_map': config.sheet_map,
+            'source_weights': config.source_weights,
+            'cron': config.cron,
+            **values,
+        }
         await MyDriveFeishuExportService._validate_config(db, obj, pk=pk, merged=merged)
         if values:
             await feishu_sheet_config_dao.update_model(db, config.id, values)
@@ -243,6 +253,23 @@ class MyDriveFeishuExportService:
             if value < 0:
                 raise errors.ForbiddenError(msg=f'来源权重不能为负数: {key}={value}')
 
+        root_category_id = values.get('root_category_id')
+        if root_category_id is not None:
+            category = (
+                await db.execute(
+                    select(Category).where(Category.id == root_category_id, Category.deleted == 0)
+                )
+            ).scalar_one_or_none()
+            if category is None:
+                raise errors.NotFoundError(msg=f'根分类不存在: {root_category_id}')
+            if category.app_code != values.get('app_code') or category.type != values.get('category_type'):
+                raise errors.ForbiddenError(
+                    msg=(
+                        f'根分类「{category.name}」归属 {category.app_code}/{category.type}，'
+                        f'与当前来源 {values.get("app_code")}/{values.get("category_type")} 不一致'
+                    )
+                )
+
     @staticmethod
     async def list_category_sources(db: AsyncSession) -> list[dict[str, Any]]:
         """
@@ -250,13 +277,14 @@ class MyDriveFeishuExportService:
 
         直接从 sys_category 聚合，不写死任何业务值：将来新增业务（如考研）后，
         只要分类表里有数据，管理端下拉就会自动出现，无需改代码。
-        附带的 `sample_names` 供管理端展示，便于确认「来源选对了」。
+        附带的 `sample_names` 供管理端展示，便于确认「来源选对了」；
+        `root_categories` 列出顶级节点，便于在同一 app_code + type 下按子树隔离（如公考 vs 考研）。
 
         :param db: 数据库会话
         :return:
         """
         stmt = (
-            select(Category.app_code, Category.type, Category.name)
+            select(Category.id, Category.parent_id, Category.app_code, Category.type, Category.name)
             .where(Category.deleted == 0)
             .order_by(Category.app_code, Category.type, Category.sort_order, Category.id)
         )
@@ -264,8 +292,12 @@ class MyDriveFeishuExportService:
 
         # 分类总量（数百条量级）一次拉回后在内存分组，比逐组查询更省往返
         grouped: dict[tuple[str, str], list[str]] = defaultdict(list)
+        roots: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for row in rows:
-            grouped[str(row.app_code), str(row.type)].append(str(row.name))
+            key = (str(row.app_code), str(row.type))
+            grouped[key].append(str(row.name))
+            if row.parent_id is None:
+                roots[key].append({'id': int(row.id), 'name': str(row.name)})
 
         return [
             {
@@ -273,6 +305,7 @@ class MyDriveFeishuExportService:
                 'category_type': category_type,
                 'category_count': len(names),
                 'sample_names': names[:CATEGORY_SAMPLE_SIZE],
+                'root_categories': roots[(app_code, category_type)],
             }
             for (app_code, category_type), names in grouped.items()
         ]
@@ -470,23 +503,72 @@ class MyDriveFeishuExportService:
         return bool(str(share.share_url or '').strip())
 
     @staticmethod
-    async def _load_app_category_ids(*, config: FeishuSheetConfig, db: AsyncSession) -> set[int]:
+    def _collect_subtree_ids(rows: list[tuple[int, int | None, str]], root_category_id: int) -> set[int]:
         """
-        加载本配置分类体系下的全部分类 ID
+        从同一来源的分类行中收集指定根节点的整棵子树 ID（含根节点自身）
 
-        多张表并存时，仅凭 resource_type 无法区分资源归属：公考的「笔记」与考研的「笔记」
-        是同一个类型值。必须用 category_id 落在本配置 app_code + category_type 的分类集合内
-        做隔离，否则每张表都会把别的业务的资源一起拉进去。
+        :param rows: (id, parent_id, name) 列表
+        :param root_category_id: 根分类 ID
+        :return:
+        """
+        known_ids = {int(row[0]) for row in rows}
+        if root_category_id not in known_ids:
+            return set()
+
+        children: dict[int, list[int]] = defaultdict(list)
+        for cat_id, parent_id, _ in rows:
+            if parent_id is not None:
+                children[int(parent_id)].append(int(cat_id))
+
+        subtree: set[int] = set()
+        stack = [root_category_id]
+        while stack:
+            current = stack.pop()
+            if current in subtree:
+                continue
+            subtree.add(current)
+            stack.extend(children.get(current, ()))
+        return subtree
+
+    @staticmethod
+    async def _load_category_map(*, config: FeishuSheetConfig, db: AsyncSession) -> dict[int, str]:
+        """
+        加载本配置作用域内的分类 id -> 分类名映射
+
+        当配置了 `root_category_id` 时，只保留该根分类及其所有子孙节点，
+        用于同一 app_code + category_type 下多业务（如公考 vs 考研）的彻底隔离。
 
         :param config: 导出配置
         :param db: 数据库会话
         :return:
         """
-        stmt = select(Category.id).where(
+        stmt = select(Category.id, Category.parent_id, Category.name).where(
             Category.app_code == config.app_code,
             Category.type == config.category_type,
         )
-        return {int(row[0]) for row in (await db.execute(stmt)).all()}
+        rows = [(int(row[0]), int(row[1]) if row[1] is not None else None, str(row[2])) for row in (await db.execute(stmt)).all()]
+        if config.root_category_id is None:
+            return {cat_id: name for cat_id, _, name in rows}
+
+        subtree_ids = MyDriveFeishuExportService._collect_subtree_ids(rows, int(config.root_category_id))
+        if not subtree_ids:
+            log.warning(
+                f'[飞书导出] 配置「{config.name}」的根分类 {config.root_category_id} '
+                f'不在 {config.app_code}/{config.category_type} 中，本次不会匹配到任何资源'
+            )
+            return {}
+        return {cat_id: name for cat_id, _, name in rows if cat_id in subtree_ids}
+
+    @staticmethod
+    async def _load_app_category_ids(*, config: FeishuSheetConfig, db: AsyncSession) -> set[int]:
+        """
+        加载本配置分类体系下的全部分类 ID（支持按 root_category_id 收窄到子树）
+
+        :param config: 导出配置
+        :param db: 数据库会话
+        :return:
+        """
+        return set(await MyDriveFeishuExportService._load_category_map(config=config, db=db))
 
     @staticmethod
     async def _count_app_categories(*, app_code: str, category_type: str, db: AsyncSession) -> int:
@@ -561,12 +643,7 @@ class MyDriveFeishuExportService:
         :param db: 数据库会话
         :return:
         """
-        stmt = select(Category.id, Category.name).where(
-            Category.app_code == config.app_code,
-            Category.type == config.category_type,
-        )
-        rows = (await db.execute(stmt)).all()
-        return {int(row[0]): str(row[1]) for row in rows}
+        return await MyDriveFeishuExportService._load_category_map(config=config, db=db)
 
     # ---------- 行组装 ----------
 
@@ -1044,14 +1121,14 @@ class MyDriveFeishuExportService:
         """
         # 一次读取同时拿到「行号索引」与「数据末行」，供后面的装饰复用，避免同一轮读两遍表
         state, last_row = await self._scan_sheet(config=config, sheet=sheet)
-        category_ids = await self._load_app_category_ids(config=config, db=db)
+        category_names = await self._load_category_map(config=config, db=db)
+        category_ids = set(category_names)
         resources = await self._load_resources(
             db=db,
             resource_types=resource_types,
             category_ids=category_ids,
             known_ids=set(state),
         )
-        category_names = await self._load_category_names(config=config, db=db)
 
         valid_options = set(config.category_options or [])
         inserts: list[list[Any]] = []

@@ -247,7 +247,7 @@ class FeishuSheetService:
 
         workbook_token, sheet_id = await self.resolve_target(workbook, sheet)
         await self.client.request(
-            'PUT',
+            'POST',
             f'/sheets/v2/spreadsheets/{workbook_token}/sheets_batch_update',
             json_body={'requests': [{'updateSheet': {'properties': {'sheetId': sheet_id, 'title': title}}}]},
         )

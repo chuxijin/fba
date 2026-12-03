@@ -29,6 +29,9 @@ class FeishuSheetConfig(Base):
     category_type: Mapped[str] = mapped_column(
         sa.String(64), default='knowledge_point', comment='分类来源：sys_category.type'
     )
+    root_category_id: Mapped[int | None] = mapped_column(
+        sa.BigInteger, default=None, comment='根分类 ID（为空则取该来源下全部分类）'
+    )
     description: Mapped[str] = mapped_column(sa.String(500), default='', comment='备注说明')
     sheet_map: Mapped[dict] = mapped_column(CompatibleJSONB, default_factory=dict, comment='资源类型 -> 子表名称')
     category_options: Mapped[list] = mapped_column(CompatibleJSONB, default_factory=list, comment='分类列下拉选项')
