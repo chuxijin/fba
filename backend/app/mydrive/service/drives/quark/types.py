@@ -41,6 +41,9 @@ def build_quark_file(
             'file_type': item.get('file_type'),
             'format_type': item.get('format_type'),
             'obj_category': item.get('obj_category'),
+            'last_update_at': item.get('last_update_at'),
+            'updated_at_ms': item.get('updated_at'),
+            'include_items': item.get('include_items'),
             **(extra or {}),
         },
     )

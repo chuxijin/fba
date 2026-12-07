@@ -7,6 +7,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.mydrive.model.account import CompatibleJSONB
 from backend.common.model import Base, TimeZone, id_key
+from backend.utils.timezone import timezone
 
 
 class MyDriveSyncRuleSet(Base):
@@ -89,6 +90,7 @@ class MyDriveSyncConfig(Base):
     cron: Mapped[str | None] = mapped_column(sa.String(128), default=None, comment='定时表达式')
     end_time: Mapped[datetime | None] = mapped_column(TimeZone, default=None, comment='配置结束时间')
     last_synced_at: Mapped[datetime | None] = mapped_column(TimeZone, default=None, comment='最近同步时间')
+    last_full_scan_at: Mapped[datetime | None] = mapped_column(TimeZone, default=None, comment='最近全树核对时间')
 
 
 class MyDriveSyncTask(Base):
@@ -141,3 +143,28 @@ class MyDriveSyncTaskItem(Base):
     file_size: Mapped[int] = mapped_column(sa.BigInteger, default=0, comment='文件大小')
     status: Mapped[str] = mapped_column(sa.String(16), default='pending', comment='执行状态')
     error_message: Mapped[str | None] = mapped_column(sa.Text, default=None, comment='错误信息')
+
+
+class MyDriveSyncDirState(Base):
+    """文件同步目录指纹表"""
+
+    __tablename__ = 'mydrive_sync_dir_state'
+    __table_args__ = (
+        sa.UniqueConstraint('config_id', 'source_dir_id', name='uq_mydrive_sync_dir_state_config_dir'),
+        sa.Index('idx_mydrive_sync_dir_state_config', 'config_id'),
+        {'comment': '文件同步目录指纹表'},
+    )
+
+    id: Mapped[id_key] = mapped_column(init=False)
+    config_id: Mapped[int] = mapped_column(
+        sa.BigInteger,
+        sa.ForeignKey('mydrive_sync_config.id', ondelete='CASCADE'),
+        comment='同步配置 ID',
+    )
+    source_dir_id: Mapped[str] = mapped_column(sa.String(128), comment='源目录 ID')
+    source_dir_path: Mapped[str] = mapped_column(sa.String(1024), comment='源目录路径')
+    last_update_at: Mapped[int | None] = mapped_column(sa.BigInteger, default=None, comment='源目录子树更新毫秒时间戳')
+    updated_at_ms: Mapped[int | None] = mapped_column(sa.BigInteger, default=None, comment='源目录更新毫秒时间戳')
+    include_items: Mapped[int | None] = mapped_column(sa.Integer, default=None, comment='直接子项数量')
+    rule_signature: Mapped[str] = mapped_column(sa.String(64), default='', comment='规则集签名')
+    synced_at: Mapped[datetime] = mapped_column(TimeZone, default_factory=timezone.now, comment='最近核对时间')

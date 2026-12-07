@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -10,12 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.mydrive.crud.crud_space import mydrive_space_dao
 from backend.app.mydrive.crud.crud_sync import (
     mydrive_sync_config_dao,
+    mydrive_sync_dir_state_dao,
     mydrive_sync_rule_dao,
     mydrive_sync_task_dao,
     mydrive_sync_task_item_dao,
 )
 from backend.app.mydrive.model.space import MyDriveSpace
-from backend.app.mydrive.model.sync import MyDriveSyncTaskItem
+from backend.app.mydrive.model.sync import MyDriveSyncDirState, MyDriveSyncTaskItem
 from backend.app.mydrive.service.drives.baidu.client import BaiduRequestError
 from backend.app.mydrive.service.drives.quark.client import QuarkRequestError
 from backend.app.mydrive.service.drives.thunder.client import ThunderRequestError
@@ -28,13 +31,36 @@ from backend.app.mydrive.service.sync.account_lock import (
     MyDriveSyncAccountLockError,
     acquire_sync_account_lock,
 )
-from backend.app.mydrive.service.sync.planner import build_directory_sync_plan, build_post_copy_rename_plan
+from backend.app.mydrive.service.sync.planner import (
+    build_directory_sync_plan,
+    build_post_copy_rename_plan,
+    build_rule_signature,
+    extract_directory_fingerprint,
+    supports_directory_fingerprint_pruning,
+)
 from backend.app.mydrive.service.sync.policy import validate_sync_spaces
 from backend.app.mydrive.service.sync.rules import SyncRule, should_exclude
 from backend.app.mydrive.service.transfer_service import transfer_files
 from backend.common.exception import errors
 from backend.common.log import log
 from backend.utils.timezone import timezone
+
+FULL_SCAN_INTERVAL = timedelta(days=7)
+
+
+@dataclass(slots=True)
+class _SyncDirContext:
+    """增量/完全同步的目录剪枝与统计上下文"""
+
+    config_id: int
+    rule_signature: str
+    force_full_scan: bool
+    can_prune: bool
+    dir_states: dict[str, MyDriveSyncDirState] = field(default_factory=dict)
+    active_dir_ids: set[str] = field(default_factory=set)
+    scanned_dirs: int = 0
+    pruned_dirs: int = 0
+    aborted: bool = False
 
 
 class MyDriveSyncExecutor:
@@ -90,6 +116,7 @@ class MyDriveSyncExecutor:
                 )
                 source = await self._create_source_space(db, source_space, target_space)
                 target = await create_file_space(db, target_space)
+                sync_ctx: _SyncDirContext | None = None
                 try:
                     if not isinstance(target, WritableFileSpace):
                         raise errors.ForbiddenError(msg='同步目标不支持写入')
@@ -109,6 +136,7 @@ class MyDriveSyncExecutor:
                             rules,
                         )
                     else:
+                        sync_ctx = await self._build_sync_dir_context(db, config, source, rules)
                         await self._sync_directory(
                             db,
                             task_id,
@@ -123,6 +151,8 @@ class MyDriveSyncExecutor:
                             rules,
                             config.source_path,
                             config.target_path,
+                            sync_ctx=sync_ctx,
+                            depth=0,
                         )
                     if account_lock.lease_lost:
                         raise errors.ForbiddenError(msg='网盘账户同步锁租约已丢失，已停止任务')
@@ -149,7 +179,20 @@ class MyDriveSyncExecutor:
         if task is not None and task.cancel_requested:
             await self._finish_task(db, task_id, 'cancelled', None)
             return {'success': False, 'task_id': task_id, 'cancelled': True}
-        await mydrive_sync_config_dao.update_model(db, config.id, {'last_synced_at': timezone.now()})
+
+        now = timezone.now()
+        config_updates: dict[str, Any] = {'last_synced_at': now}
+        if sync_ctx is not None:
+            if task is not None:
+                statistics = dict(task.statistics)
+                statistics['scanned_dirs'] = sync_ctx.scanned_dirs
+                statistics['pruned_dirs'] = sync_ctx.pruned_dirs
+                await mydrive_sync_task_dao.update_model(db, task_id, {'statistics': statistics})
+            if sync_ctx.can_prune and sync_ctx.force_full_scan and not sync_ctx.aborted:
+                config_updates['last_full_scan_at'] = now
+                await mydrive_sync_dir_state_dao.delete_stale_by_config(db, config.id, sync_ctx.active_dir_ids)
+
+        await mydrive_sync_config_dao.update_model(db, config.id, config_updates)
         await self._finish_task(db, task_id, 'completed', None)
         return {'success': True, 'task_id': task_id}
 
@@ -160,6 +203,79 @@ class MyDriveSyncExecutor:
         if source_space.account_id is not None:
             account_keys.add(f'{source_space.provider}:{source_space.account_id}')
         return account_keys
+
+    async def _build_sync_dir_context(
+        self,
+        db: AsyncSession,
+        config: Any,
+        source: FileSpace,
+        rules: list[SyncRule],
+    ) -> _SyncDirContext:
+        """构建目录剪枝与统计上下文。"""
+        can_prune = supports_directory_fingerprint_pruning(source.locator)
+        dir_states: dict[str, MyDriveSyncDirState] = {}
+        force_full_scan = True
+        if can_prune:
+            dir_states = await mydrive_sync_dir_state_dao.list_map_by_config(db, config.id)
+            last_full = getattr(config, 'last_full_scan_at', None)
+            force_full_scan = last_full is None or (timezone.now() - last_full) >= FULL_SCAN_INTERVAL
+        return _SyncDirContext(
+            config_id=config.id,
+            rule_signature=build_rule_signature(rules),
+            force_full_scan=force_full_scan,
+            can_prune=can_prune,
+            dir_states=dir_states,
+        )
+
+    @staticmethod
+    def _should_prune_directory(sync_ctx: _SyncDirContext | None, source_dir: FileObject) -> bool:
+        """判断子目录是否命中未变更指纹，可直接跳过递归。"""
+        if sync_ctx is None or not sync_ctx.can_prune or sync_ctx.force_full_scan or sync_ctx.aborted:
+            return False
+        state = sync_ctx.dir_states.get(source_dir.file_id)
+        if state is None:
+            return False
+        last_update_at, updated_at_ms, include_items = extract_directory_fingerprint(source_dir)
+        if last_update_at is None and updated_at_ms is None:
+            return False
+        return (
+            state.last_update_at == last_update_at
+            and state.updated_at_ms == updated_at_ms
+            and state.include_items == include_items
+            and state.rule_signature == sync_ctx.rule_signature
+        )
+
+    @staticmethod
+    def _save_directory_fingerprint(db: AsyncSession, sync_ctx: _SyncDirContext | None, source_dir: FileObject) -> None:
+        """同步成功后记录或更新源子目录的变更指纹。"""
+        if sync_ctx is None or not sync_ctx.can_prune or sync_ctx.aborted:
+            return
+        sync_ctx.active_dir_ids.add(source_dir.file_id)
+        last_update_at, updated_at_ms, include_items = extract_directory_fingerprint(source_dir)
+        if last_update_at is None and updated_at_ms is None:
+            return
+        now = timezone.now()
+        state = sync_ctx.dir_states.get(source_dir.file_id)
+        if state is None:
+            state = MyDriveSyncDirState(
+                config_id=sync_ctx.config_id,
+                source_dir_id=source_dir.file_id,
+                source_dir_path=source_dir.path,
+                last_update_at=last_update_at,
+                updated_at_ms=updated_at_ms,
+                include_items=include_items,
+                rule_signature=sync_ctx.rule_signature,
+                synced_at=now,
+            )
+            db.add(state)
+            sync_ctx.dir_states[source_dir.file_id] = state
+            return
+        state.source_dir_path = source_dir.path
+        state.last_update_at = last_update_at
+        state.updated_at_ms = updated_at_ms
+        state.include_items = include_items
+        state.rule_signature = sync_ctx.rule_signature
+        state.synced_at = now
 
     async def _sync_directory(
         self,
@@ -176,10 +292,18 @@ class MyDriveSyncExecutor:
         rules: list[SyncRule],
         source_root_path: str,
         target_root_path: str,
+        *,
+        sync_ctx: _SyncDirContext | None = None,
+        depth: int = 0,
     ) -> None:
         """递归同步单个目录。"""
         if await self._is_cancel_requested(db, task_id):
+            if sync_ctx is not None:
+                sync_ctx.aborted = True
             return
+
+        if sync_ctx is not None:
+            sync_ctx.scanned_dirs += 1
 
         source_items = await source.list(source_directory)
         filtered_source_items = [
@@ -232,13 +356,21 @@ class MyDriveSyncExecutor:
                 rules,
                 source_root_path,
                 target_root_path,
+                sync_ctx=sync_ctx,
+                depth=depth + 1,
             )
+            self._save_directory_fingerprint(db, sync_ctx, directory)
 
         for source_directory_item in filtered_source_items:
             if not source_directory_item.is_directory or source_directory_item in plan.directories_to_create:
                 continue
             target_directory_item = target_by_name.get(source_directory_item.name)
             if target_directory_item is None or not target_directory_item.is_directory:
+                continue
+            if self._should_prune_directory(sync_ctx, source_directory_item):
+                assert sync_ctx is not None
+                sync_ctx.pruned_dirs += 1
+                sync_ctx.active_dir_ids.add(source_directory_item.file_id)
                 continue
             await self._sync_directory(
                 db,
@@ -254,7 +386,10 @@ class MyDriveSyncExecutor:
                 rules,
                 source_root_path,
                 target_root_path,
+                sync_ctx=sync_ctx,
+                depth=depth + 1,
             )
+            self._save_directory_fingerprint(db, sync_ctx, source_directory_item)
 
         copied_files = await self._copy_files(
             db,
@@ -292,6 +427,8 @@ class MyDriveSyncExecutor:
             )
         ]
         await self._remove_items(db, task_id, target, target_items_to_remove, target_path)
+        if sync_ctx is not None and not sync_ctx.aborted and await self._is_cancel_requested(db, task_id):
+            sync_ctx.aborted = True
 
     async def _overwrite_directory(
         self,

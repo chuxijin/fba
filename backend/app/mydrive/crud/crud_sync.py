@@ -6,6 +6,7 @@ from sqlalchemy_crud_plus import CRUDPlus
 
 from backend.app.mydrive.model.sync import (
     MyDriveSyncConfig,
+    MyDriveSyncDirState,
     MyDriveSyncRule,
     MyDriveSyncRuleSet,
     MyDriveSyncTask,
@@ -182,8 +183,39 @@ class CRUDMyDriveSyncTaskItem(CRUDPlus[MyDriveSyncTaskItem]):
         return select(self.model).where(self.model.task_id == task_id, self.model.deleted == 0).order_by(self.model.id)
 
 
+class CRUDMyDriveSyncDirState(CRUDPlus[MyDriveSyncDirState]):
+    """同步目录指纹 CRUD"""
+
+    async def list_map_by_config(self, db: AsyncSession, config_id: int) -> dict[str, MyDriveSyncDirState]:
+        """
+        获取同步配置下的全部目录指纹映射。
+
+        :param db: 数据库会话
+        :param config_id: 同步配置 ID
+        :return:
+        """
+        stmt = select(self.model).where(self.model.config_id == config_id, self.model.deleted == 0)
+        items = (await db.execute(stmt)).scalars().all()
+        return {item.source_dir_id: item for item in items}
+
+    async def delete_stale_by_config(self, db: AsyncSession, config_id: int, active_dir_ids: set[str]) -> None:
+        """
+        清理同步配置下已不存在的源目录指纹。
+
+        :param db: 数据库会话
+        :param config_id: 同步配置 ID
+        :param active_dir_ids: 本次完整扫描确认存在的源目录 ID 集合
+        :return:
+        """
+        stmt = delete(self.model).where(self.model.config_id == config_id)
+        if active_dir_ids:
+            stmt = stmt.where(self.model.source_dir_id.notin_(active_dir_ids))
+        await db.execute(stmt)
+
+
 mydrive_sync_rule_set_dao: CRUDMyDriveSyncRuleSet = CRUDMyDriveSyncRuleSet(MyDriveSyncRuleSet)
 mydrive_sync_rule_dao: CRUDMyDriveSyncRule = CRUDMyDriveSyncRule(MyDriveSyncRule)
 mydrive_sync_config_dao: CRUDMyDriveSyncConfig = CRUDMyDriveSyncConfig(MyDriveSyncConfig)
 mydrive_sync_task_dao: CRUDMyDriveSyncTask = CRUDMyDriveSyncTask(MyDriveSyncTask)
 mydrive_sync_task_item_dao: CRUDMyDriveSyncTaskItem = CRUDMyDriveSyncTaskItem(MyDriveSyncTaskItem)
+mydrive_sync_dir_state_dao: CRUDMyDriveSyncDirState = CRUDMyDriveSyncDirState(MyDriveSyncDirState)

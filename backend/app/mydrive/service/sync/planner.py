@@ -2,9 +2,11 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 
-from backend.app.mydrive.service.filesystem.models import FileObject
+from backend.app.mydrive.service.filesystem.models import FileObject, SpaceLocator, SpaceType
 from backend.app.mydrive.service.sync.rules import SyncRule, rename_name
 
 
@@ -105,3 +107,44 @@ def build_post_copy_rename_plan(files: list[FileObject], rules: list[SyncRule]) 
     :return:
     """
     return [(file, renamed_name) for file in files if (renamed_name := rename_name(file.name, rules)) != file.name]
+
+
+def supports_directory_fingerprint_pruning(locator: SpaceLocator) -> bool:
+    """判断文件空间是否支持基于子树指纹跳过未变更目录。"""
+    return locator.provider == 'quark' and locator.space_type == SpaceType.SHARE_LINK
+
+
+def extract_directory_fingerprint(directory: FileObject) -> tuple[int | None, int | None, int | None]:
+    """
+    提取目录的远端变更指纹。
+
+    :param directory: 目录对象
+    :return: (last_update_at, updated_at_ms, include_items)
+    """
+    return (
+        _as_int_or_none(directory.extra.get('last_update_at')),
+        _as_int_or_none(directory.extra.get('updated_at_ms')),
+        _as_int_or_none(directory.extra.get('include_items')),
+    )
+
+
+def build_rule_signature(rules: list[SyncRule]) -> str:
+    """生成同步规则集的稳定签名，用于规则变化时自动失效目录缓存。"""
+    enabled_payload = [
+        {'rule_type': rule.rule_type, 'pattern': rule.pattern, 'replacement': rule.replacement}
+        for rule in rules
+        if rule.is_enabled
+    ]
+    encoded = json.dumps(enabled_payload, ensure_ascii=False, sort_keys=True).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()[:32]
+
+
+def _as_int_or_none(value: object) -> int | None:
+    """安全转换可空整型字段。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None

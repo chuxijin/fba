@@ -6,6 +6,7 @@ from backend.app.mydrive.model.resource import MyDriveResource, MyDriveResourceS
 from backend.app.mydrive.model.space import MyDriveSpace
 from backend.app.mydrive.model.sync import (
     MyDriveSyncConfig,
+    MyDriveSyncDirState,
     MyDriveSyncRule,
     MyDriveSyncRuleSet,
     MyDriveSyncTask,
@@ -21,6 +22,7 @@ __all__ = [
     'MyDriveResourceViewHistory',
     'MyDriveSpace',
     'MyDriveSyncConfig',
+    'MyDriveSyncDirState',
     'MyDriveSyncRule',
     'MyDriveSyncRuleSet',
     'MyDriveSyncTask',
