@@ -5,6 +5,7 @@ import json
 import time
 
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -14,10 +15,36 @@ from fastapi import UploadFile
 from backend.common.exception import errors
 from backend.core.conf import settings
 
-WECHAT_TOKEN_URL = 'https://api.weixin.qq.com/cgi-bin/token'
-WECHAT_UPLOAD_IMAGE_URL = 'https://api.weixin.qq.com/cgi-bin/media/uploadimg'
+WECHAT_API_BASE = 'https://api.weixin.qq.com'
+WECHAT_TOKEN_URL = f'{WECHAT_API_BASE}/cgi-bin/token'
+WECHAT_UPLOAD_IMAGE_PATH = '/cgi-bin/media/uploadimg'
+WECHAT_ADD_MATERIAL_PATH = '/cgi-bin/material/add_material'
 SUPPORTED_IMAGE_EXTENSIONS = {'jpg', 'jpeg', 'png'}
+SUPPORTED_MATERIAL_TYPES = {'image', 'thumb'}
+TOKEN_RETRY_ERRCODES = {40001, 40014, 42001}
 PAYLOAD_MAX_AGE_SECONDS = 600
+
+# 仅放行公众号内容发布、素材管理及自定义菜单接口，防止固定出口 IP 被滥用
+ALLOWED_PROXY_PATHS = {
+    '/cgi-bin/draft/add',
+    '/cgi-bin/draft/get',
+    '/cgi-bin/draft/update',
+    '/cgi-bin/draft/delete',
+    '/cgi-bin/draft/batchget',
+    '/cgi-bin/draft/count',
+    '/cgi-bin/freepublish/submit',
+    '/cgi-bin/freepublish/get',
+    '/cgi-bin/freepublish/delete',
+    '/cgi-bin/freepublish/batchget',
+    '/cgi-bin/freepublish/getarticle',
+    '/cgi-bin/menu/get',
+    '/cgi-bin/menu/create',
+    '/cgi-bin/menu/delete',
+    '/cgi-bin/get_current_selfmenu_info',
+    '/cgi-bin/material/batchget_material',
+    '/cgi-bin/material/del_material',
+    '/cgi-bin/material/get_materialcount',
+}
 
 
 def _required_setting(name: str) -> str:
@@ -28,6 +55,8 @@ def _required_setting(name: str) -> str:
 
 
 class WechatMediaService:
+    """微信公众号固定出口 IP 中转服务"""
+
     def __init__(self) -> None:
         self._token_cache: dict[str, tuple[str, float]] = {}
         self._token_lock = asyncio.Lock()
@@ -68,15 +97,17 @@ class WechatMediaService:
             raise errors.AuthorizationError(msg='素材中转凭证已过期，请重试')
         return {'appid': appid, 'appsecret': appsecret}
 
-    async def get_access_token(self, appid: str, appsecret: str) -> str:
-        cached = self._token_cache.get(appid)
-        if cached and time.monotonic() < cached[1]:
-            return cached[0]
-
-        async with self._token_lock:
+    async def get_access_token(self, appid: str, appsecret: str, *, force_refresh: bool = False) -> str:
+        if not force_refresh:
             cached = self._token_cache.get(appid)
             if cached and time.monotonic() < cached[1]:
                 return cached[0]
+
+        async with self._token_lock:
+            if not force_refresh:
+                cached = self._token_cache.get(appid)
+                if cached and time.monotonic() < cached[1]:
+                    return cached[0]
 
             try:
                 async with httpx.AsyncClient(timeout=15) as client:
@@ -112,32 +143,141 @@ class WechatMediaService:
         if file.size is not None and file.size > max_size:
             raise errors.RequestError(msg=f'图片不能超过 {max_size // 1024 // 1024} MB')
 
-    async def upload_article_image(self, file: UploadFile, appid: str, appsecret: str) -> str:
-        self._validate_image(file)
-        access_token = await self.get_access_token(appid, appsecret)
-        await file.seek(0)
-        try:
-            async with httpx.AsyncClient(timeout=60) as client:
-                response = await client.post(
-                    WECHAT_UPLOAD_IMAGE_URL,
-                    params={'access_token': access_token},
-                    files={
-                        'media': (
-                            file.filename or 'image.jpg',
-                            file.file,
-                            file.content_type or 'application/octet-stream',
-                        )
-                    },
-                )
-                response.raise_for_status()
-                data = response.json()
-        except (httpx.HTTPError, ValueError) as exc:
-            raise errors.GatewayError(msg=f'连接微信图片上传接口失败：{exc!s}') from exc
+    @staticmethod
+    def validate_proxy_target(method: str, path: str) -> tuple[str, str]:
+        """校验中转目标的 HTTP 方法与微信接口白名单路径"""
+        clean_method = method.strip().upper()
+        if clean_method not in {'GET', 'POST'}:
+            raise errors.RequestError(msg='仅支持 GET 或 POST 请求')
 
+        clean_path = path.strip()
+        if not clean_path.startswith('/') or '?' in clean_path or '..' in clean_path or '://' in clean_path:
+            raise errors.RequestError(msg='微信接口路径格式无效')
+        if clean_path not in ALLOWED_PROXY_PATHS:
+            raise errors.RequestError(msg=f'不支持中转该微信接口：{clean_path}')
+        return clean_method, clean_path
+
+    async def _post_image_file(
+        self,
+        path: str,
+        file: UploadFile,
+        appid: str,
+        appsecret: str,
+        action: str,
+        extra_params: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """复用图片校验与 token 自动刷新逻辑，上传图片到指定微信接口"""
+        self._validate_image(file)
+        file_bytes = await file.read()
+        if not file_bytes:
+            raise errors.RequestError(msg='上传的图片内容为空')
+
+        max_size = int(getattr(settings, 'WECHAT_MEDIA_IMAGE_SIZE_MAX', 10 * 1024 * 1024))
+        if len(file_bytes) > max_size:
+            raise errors.RequestError(msg=f'图片不能超过 {max_size // 1024 // 1024} MB')
+
+        for attempt in range(2):
+            access_token = await self.get_access_token(appid, appsecret, force_refresh=attempt > 0)
+            query = dict(extra_params or {})
+            query['access_token'] = access_token
+            try:
+                async with httpx.AsyncClient(timeout=60) as client:
+                    response = await client.post(
+                        f'{WECHAT_API_BASE}{path}',
+                        params=query,
+                        files={
+                            'media': (
+                                file.filename or 'image.jpg',
+                                file_bytes,
+                                file.content_type or 'application/octet-stream',
+                            )
+                        },
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise errors.GatewayError(msg=f'连接微信{action}接口失败：{exc!s}') from exc
+
+            if data.get('errcode') in TOKEN_RETRY_ERRCODES and attempt == 0:
+                continue
+            return data
+
+        return {}
+
+    async def upload_article_image(self, file: UploadFile, appid: str, appsecret: str) -> str:
+        """上传图文消息正文图片（不占用永久素材数）"""
+        data = await self._post_image_file(WECHAT_UPLOAD_IMAGE_PATH, file, appid, appsecret, '图片上传')
         url = data.get('url')
         if not url:
             raise self._wechat_error(data, '上传微信公众号文章图片')
         return str(url)
+
+    async def upload_permanent_material(
+        self,
+        file: UploadFile,
+        appid: str,
+        appsecret: str,
+        media_type: str = 'image',
+    ) -> dict[str, str]:
+        """上传永久图片/缩略图素材，返回 media_id（用于文章封面）和 url"""
+        clean_type = media_type.strip().lower()
+        if clean_type not in SUPPORTED_MATERIAL_TYPES:
+            raise errors.RequestError(msg='仅支持 image 或 thumb 类型的永久素材')
+
+        data = await self._post_image_file(
+            WECHAT_ADD_MATERIAL_PATH,
+            file,
+            appid,
+            appsecret,
+            '永久素材上传',
+            extra_params={'type': clean_type},
+        )
+        media_id = data.get('media_id')
+        if not media_id:
+            raise self._wechat_error(data, '上传微信公众号永久素材')
+        return {
+            'media_id': str(media_id),
+            'url': str(data.get('url') or ''),
+        }
+
+    async def proxy_request(
+        self,
+        appid: str,
+        appsecret: str,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """受控白名单透传微信官方 JSON API，保留微信返回的 errcode 以便调用方精准处理"""
+        clean_method, clean_path = self.validate_proxy_target(method, path)
+        for attempt in range(2):
+            access_token = await self.get_access_token(appid, appsecret, force_refresh=attempt > 0)
+            query = {k: v for k, v in (params or {}).items() if k != 'access_token'}
+            query['access_token'] = access_token
+            request_kwargs: dict[str, Any] = {'params': query}
+            if clean_method == 'POST' and body is not None:
+                # 显式按 utf-8 编码 json，避免 ensure_ascii=True 把中文转成 \uXXXX 影响微信展示
+                request_kwargs['content'] = json.dumps(body, ensure_ascii=False).encode('utf-8')
+                request_kwargs['headers'] = {'Content-Type': 'application/json; charset=utf-8'}
+
+            try:
+                async with httpx.AsyncClient(timeout=30) as client:
+                    response = await client.request(
+                        clean_method,
+                        f'{WECHAT_API_BASE}{clean_path}',
+                        **request_kwargs,
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                raise errors.GatewayError(msg=f'连接微信接口 {clean_path} 失败：{exc!s}') from exc
+
+            if isinstance(data, dict) and data.get('errcode') in TOKEN_RETRY_ERRCODES and attempt == 0:
+                continue
+            return data if isinstance(data, dict) else {'result': data}
+
+        return {}
 
 
 media_service = WechatMediaService()
