@@ -45,7 +45,10 @@ from backend.common.exception import errors
 from backend.common.log import log
 from backend.utils.timezone import timezone
 
-FULL_SCAN_INTERVAL = timedelta(days=7)
+FULL_SCAN_BASE_DAYS = 7
+FULL_SCAN_STAGGER_DAYS = 8
+FULL_SCAN_SCATTER_STEP = 5
+FULL_SCAN_GRACE = timedelta(hours=6)
 
 
 @dataclass(slots=True)
@@ -204,6 +207,12 @@ class MyDriveSyncExecutor:
             account_keys.add(f'{source_space.provider}:{source_space.account_id}')
         return account_keys
 
+    @staticmethod
+    def _get_full_scan_interval(config_id: int) -> timedelta:
+        """按配置 ID 计算错峰全树兜底周期（7~14 天）。"""
+        bucket = (abs(int(config_id)) * FULL_SCAN_SCATTER_STEP) % FULL_SCAN_STAGGER_DAYS
+        return timedelta(days=FULL_SCAN_BASE_DAYS + bucket) - FULL_SCAN_GRACE
+
     async def _build_sync_dir_context(
         self,
         db: AsyncSession,
@@ -218,7 +227,9 @@ class MyDriveSyncExecutor:
         if can_prune:
             dir_states = await mydrive_sync_dir_state_dao.list_map_by_config(db, config.id)
             last_full = getattr(config, 'last_full_scan_at', None)
-            force_full_scan = last_full is None or (timezone.now() - last_full) >= FULL_SCAN_INTERVAL
+            force_full_scan = last_full is None or (timezone.now() - last_full) >= self._get_full_scan_interval(
+                config.id
+            )
         return _SyncDirContext(
             config_id=config.id,
             rule_signature=build_rule_signature(rules),

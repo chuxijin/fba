@@ -41,6 +41,7 @@ class QuarkRequest:
 
     _TASK_POLL_ATTEMPTS = 60
     _TASK_POLL_INTERVAL_SECONDS = 3
+    _FILE_BATCH_SIZE = 50
     _PAN_BASE_URL = 'https://pan.quark.cn'
     _DRIVE_BASE_URL = 'https://drive-pc.quark.cn/1/clouddrive'
     _SHARE_BASE_URL = 'https://drive-h.quark.cn/1/clouddrive'
@@ -307,26 +308,29 @@ class QuarkRequest:
         :param target_id: 目标目录 ID
         :return:
         """
-        response = await self._request(
-            'POST',
-            self._DRIVE_BASE_URL,
-            '/share/sharepage/save',
-            params={'pr': 'ucpro', 'fr': 'pc'},
-            data={
-                'fid_list': file_ids,
-                'fid_token_list': file_tokens,
-                'to_pdir_fid': target_id,
-                'pdir_fid': parent_id,
-                'pdir_save_all': False,
-                'pwd_id': share_id,
-                'scene': 'link',
-                'stoken': token,
-                'exclude_fids': [],
-            },
-        )
-        task_id = str(response.get('data', {}).get('task_id') or '')
-        if task_id:
-            await self._wait_task(task_id)
+        for start in range(0, len(file_ids), self._FILE_BATCH_SIZE):
+            batch_ids = file_ids[start : start + self._FILE_BATCH_SIZE]
+            batch_tokens = file_tokens[start : start + self._FILE_BATCH_SIZE]
+            response = await self._request(
+                'POST',
+                self._DRIVE_BASE_URL,
+                '/share/sharepage/save',
+                params={'pr': 'ucpro', 'fr': 'pc'},
+                data={
+                    'fid_list': batch_ids,
+                    'fid_token_list': batch_tokens,
+                    'to_pdir_fid': target_id,
+                    'pdir_fid': parent_id,
+                    'pdir_save_all': False,
+                    'pwd_id': share_id,
+                    'scene': 'link',
+                    'stoken': token,
+                    'exclude_fids': [],
+                },
+            )
+            task_id = str(response.get('data', {}).get('task_id') or '')
+            if task_id:
+                await self._wait_task(task_id)
 
     async def rename_file(self, file_id: str, new_name: str) -> None:
         """
@@ -351,13 +355,14 @@ class QuarkRequest:
         :param file_ids: 文件 ID 列表
         :return:
         """
-        await self._request(
-            'POST',
-            self._DRIVE_BASE_URL,
-            '/file/delete',
-            params={'pr': 'ucpro', 'fr': 'pc'},
-            data={'action_type': 2, 'filelist': file_ids, 'exclude_fids': []},
-        )
+        for batch_ids in self._iter_batches(file_ids):
+            await self._request(
+                'POST',
+                self._DRIVE_BASE_URL,
+                '/file/delete',
+                params={'pr': 'ucpro', 'fr': 'pc'},
+                data={'action_type': 2, 'filelist': batch_ids, 'exclude_fids': []},
+            )
 
     async def create_share(self, file_ids: list[str], title: str, expires_in_days: int) -> ShareLink:
         """
@@ -470,6 +475,11 @@ class QuarkRequest:
                 raise QuarkRequestError('夸克未能取消该分享，链接可能不属于当前账户或已失效', error_code=15000) from exc
             raise
 
+    @classmethod
+    def _iter_batches(cls, items: list[str]) -> list[list[str]]:
+        """按夸克单次请求上限切分文件 ID 列表。"""
+        return [items[index : index + cls._FILE_BATCH_SIZE] for index in range(0, len(items), cls._FILE_BATCH_SIZE)]
+
     async def _operate_files(self, path: str, file_ids: list[str], target_id: str) -> None:
         """
         执行夸克盘内复制或移动。
@@ -479,13 +489,14 @@ class QuarkRequest:
         :param target_id: 目标目录 ID
         :return:
         """
-        await self._request(
-            'POST',
-            self._DRIVE_BASE_URL,
-            path,
-            params={'pr': 'ucpro', 'fr': 'pc'},
-            data={'action_type': 1, 'filelist': file_ids, 'to_pdir_fid': target_id, 'exclude_fids': []},
-        )
+        for batch_ids in self._iter_batches(file_ids):
+            await self._request(
+                'POST',
+                self._DRIVE_BASE_URL,
+                path,
+                params={'pr': 'ucpro', 'fr': 'pc'},
+                data={'action_type': 1, 'filelist': batch_ids, 'to_pdir_fid': target_id, 'exclude_fids': []},
+            )
 
     async def _wait_task(self, task_id: str) -> None:
         """

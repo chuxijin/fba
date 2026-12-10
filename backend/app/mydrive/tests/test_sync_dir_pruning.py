@@ -3,6 +3,7 @@
 import asyncio
 from datetime import timedelta
 from pathlib import PurePosixPath
+from types import SimpleNamespace
 
 from backend.app.mydrive.model.space import MyDriveSpace
 from backend.app.mydrive.model.sync import MyDriveSyncDirState
@@ -314,3 +315,64 @@ def test_should_not_prune_when_fingerprint_missing_or_full_scan_due() -> None:
     )
     assert not executor._should_prune_directory(ctx_full_due, dir_with_ts)
     assert (timezone.now() - (timezone.now() - timedelta(days=8))) >= timedelta(days=7)
+
+
+def test_full_scan_interval_staggers_between_7_and_14_days(monkeypatch) -> None:
+    """全树兜底周期应在 7~14 天内按配置 ID 均匀错峰，并保留 6 小时凌晨宽限。"""
+    executor = MyDriveSyncExecutor()
+    intervals = [executor._get_full_scan_interval(cfg_id) for cfg_id in range(1, 17)]
+    assert min(intervals) == timedelta(days=7) - timedelta(hours=6)
+    assert max(intervals) == timedelta(days=14) - timedelta(hours=6)
+    # 连续 8 个配置 ID 应打散分布到全部 8 个天数桶
+    assert len({executor._get_full_scan_interval(cfg_id) for cfg_id in range(1, 9)}) == 8
+
+    # 验证 _build_sync_dir_context 使用配置各自的梯度周期判定到期（config_id=8 -> bucket=0 -> 7 天桶）
+    monkeypatch.setattr(
+        'backend.app.mydrive.service.sync.executor.mydrive_sync_dir_state_dao.list_map_by_config',
+        lambda db, config_id: asyncio.sleep(0, result={}),
+    )
+    source = _TreeQuarkShareSpace({})
+    now = timezone.now()
+
+    # 6 天半前扫过（尚未进入第 7 天 6 小时宽限期）-> 不强制全扫
+    ctx_not_due = asyncio.run(
+        executor._build_sync_dir_context(
+            _DummyDB(),
+            SimpleNamespace(id=8, last_full_scan_at=now - timedelta(days=6, hours=12)),
+            source,
+            [],
+        )
+    )
+    assert ctx_not_due.force_full_scan is False
+
+    # 6 天 19 小时前扫过（进入第 7 天 6 小时宽限期）-> 触发全扫
+    ctx_due_7d = asyncio.run(
+        executor._build_sync_dir_context(
+            _DummyDB(),
+            SimpleNamespace(id=8, last_full_scan_at=now - timedelta(days=6, hours=19)),
+            source,
+            [],
+        )
+    )
+    assert ctx_due_7d.force_full_scan is True
+
+    # 同一时刻换用 14 天桶的配置（config_id=7 -> (7*5)%8=3 -> 10天；找 bucket=7 -> (config_id*5)%8==7 -> config_id=3）
+    ctx_other_bucket = asyncio.run(
+        executor._build_sync_dir_context(
+            _DummyDB(),
+            SimpleNamespace(id=3, last_full_scan_at=now - timedelta(days=13, hours=12)),
+            source,
+            [],
+        )
+    )
+    assert ctx_other_bucket.force_full_scan is False
+
+    ctx_other_bucket_due = asyncio.run(
+        executor._build_sync_dir_context(
+            _DummyDB(),
+            SimpleNamespace(id=3, last_full_scan_at=now - timedelta(days=13, hours=19)),
+            source,
+            [],
+        )
+    )
+    assert ctx_other_bucket_due.force_full_scan is True

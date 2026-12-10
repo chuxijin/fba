@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import asyncio
+import json
 
 from unittest.mock import AsyncMock, call
 
@@ -187,3 +188,46 @@ def test_quark_get_share_resolves_local_share_id_by_pwd_id() -> None:
 
     assert share is not None
     assert share.share_id == 'local-share-id'
+
+
+def test_quark_file_operations_chunk_fids_into_batches_of_fifty() -> None:
+    """夸克批量删除、复制与转存请求应按 50 个上限分片提交。"""
+    delete_batches: list[list[str]] = []
+    copy_batches: list[list[str]] = []
+    save_batches: list[tuple[list[str], list[str]]] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode('utf-8'))
+        if request.url.path == '/1/clouddrive/file/delete':
+            delete_batches.append(payload['filelist'])
+            return httpx.Response(200, json={'code': 0, 'data': {}})
+        if request.url.path == '/1/clouddrive/file/copy':
+            copy_batches.append(payload['filelist'])
+            return httpx.Response(200, json={'code': 0, 'data': {}})
+        if request.url.path == '/1/clouddrive/share/sharepage/save':
+            save_batches.append((payload['fid_list'], payload['fid_token_list']))
+            return httpx.Response(200, json={'code': 0, 'data': {}})
+        raise AssertionError(f'未预期的请求路径: {request.url.path}')
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
+    request = QuarkRequest('cookie=value', client=client)
+
+    ids_120 = [f'fid-{i}' for i in range(120)]
+    ids_105 = [f'copy-{i}' for i in range(105)]
+    ids_55 = [f'save-{i}' for i in range(55)]
+    tokens_55 = [f'tok-{i}' for i in range(55)]
+
+    asyncio.run(request.remove_files(ids_120))
+    asyncio.run(request.copy_files(ids_105, 'target-dir'))
+    asyncio.run(request.save_share_files('share-1', 'stoken', '0', ids_55, tokens_55, 'target-dir'))
+    asyncio.run(client.aclose())
+
+    assert [len(batch) for batch in delete_batches] == [50, 50, 20]
+    assert [fid for batch in delete_batches for fid in batch] == ids_120
+
+    assert [len(batch) for batch in copy_batches] == [50, 50, 5]
+    assert [fid for batch in copy_batches for fid in batch] == ids_105
+
+    assert [(len(fids), len(toks)) for fids, toks in save_batches] == [(50, 50), (5, 5)]
+    assert [fid for fids, _ in save_batches for fid in fids] == ids_55
+    assert [tok for _, toks in save_batches for tok in toks] == tokens_55

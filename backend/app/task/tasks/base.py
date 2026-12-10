@@ -65,9 +65,11 @@ class TaskBase(Task):
         try:
             from backend.plugin.notify.service.notify_service import notify_service
 
+            custom_title = str(getattr(exc, 'notify_title', '') or '').strip()
+            custom_content = str(getattr(exc, 'notify_content', '') or '').strip()
             await notify_service.send(
-                title=f'[{settings.MACHINE_ID}] 定时任务执行失败: {task_name}',
-                content=(f'任务ID: {task_id}\n异常: {str(exc)[:500]}'),
+                title=custom_title or f'[{settings.MACHINE_ID}] 定时任务执行失败: {task_name}',
+                content=custom_content or f'任务ID: {task_id}\n异常: {str(exc)[:500]}',
                 options={'tags': '定时任务|执行失败'},
                 source='celery_task',
             )
