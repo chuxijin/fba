@@ -9,6 +9,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.mydrive.crud.crud_account import mydrive_account_dao
 from backend.app.mydrive.crud.crud_space import mydrive_space_dao
 from backend.app.mydrive.crud.crud_sync import (
     mydrive_sync_config_dao,
@@ -17,12 +18,13 @@ from backend.app.mydrive.crud.crud_sync import (
     mydrive_sync_task_dao,
     mydrive_sync_task_item_dao,
 )
+from backend.app.mydrive.model.account import MyDriveAccount
 from backend.app.mydrive.model.space import MyDriveSpace
 from backend.app.mydrive.model.sync import MyDriveSyncDirState, MyDriveSyncTaskItem
 from backend.app.mydrive.service.drives.baidu.client import BaiduRequestError
 from backend.app.mydrive.service.drives.quark.client import QuarkRequestError
 from backend.app.mydrive.service.drives.thunder.client import ThunderRequestError
-from backend.app.mydrive.service.filesystem.exceptions import MyDriveError
+from backend.app.mydrive.service.filesystem.exceptions import AccountAuthExpiredError, MyDriveError
 from backend.app.mydrive.service.filesystem.factory import create_file_space
 from backend.app.mydrive.service.filesystem.models import FileObject, SpaceType
 from backend.app.mydrive.service.filesystem.spaces import FileSpace, ShareableFileSpace, TransferSource, WritableFileSpace
@@ -38,7 +40,7 @@ from backend.app.mydrive.service.sync.planner import (
     extract_directory_fingerprint,
     supports_directory_fingerprint_pruning,
 )
-from backend.app.mydrive.service.sync.policy import validate_sync_spaces
+from backend.app.mydrive.service.sync.policy import get_effective_sync_account_ids, validate_sync_spaces
 from backend.app.mydrive.service.sync.rules import SyncRule, should_exclude
 from backend.app.mydrive.service.transfer_service import transfer_files
 from backend.common.exception import errors
@@ -106,6 +108,20 @@ class MyDriveSyncExecutor:
 
         try:
             validate_sync_spaces(source_space, target_space)
+            inactive_account = await self._find_inactive_account(db, source_space, target_space, config.owner_id)
+            if inactive_account is not None:
+                skip_reason = (
+                    f'网盘账户 {inactive_account.display_name}（ID:{inactive_account.id}）'
+                    f'状态为 {inactive_account.status}，已跳过同步'
+                )
+                await self._finish_task(db, task_id, 'failed', skip_reason)
+                return {
+                    'success': False,
+                    'task_id': task_id,
+                    'config_name': config.name,
+                    'error': skip_reason,
+                    'suppress_notify': True,
+                }
             rules = await self._get_rules(db, config.rule_set_id)
             account_keys = self._get_account_lock_keys(source_space, target_space)
             async with acquire_sync_account_lock(account_keys) as account_lock:
@@ -169,6 +185,22 @@ class MyDriveSyncExecutor:
         except errors.ForbiddenError as exc:
             await self._finish_task(db, task_id, 'failed', exc.msg)
             return {'success': False, 'task_id': task_id, 'config_name': config.name, 'error': exc.msg}
+        except AccountAuthExpiredError as exc:
+            marked_first, marked_accounts = await self._handle_auth_expired(
+                db, source_space, target_space, config.owner_id
+            )
+            error_message = str(exc)
+            if marked_accounts:
+                account_desc = '、'.join(f'{acc.display_name}（ID:{acc.id}）' for acc in marked_accounts)
+                error_message = f'账户 {account_desc} 授权已失效，后续关联任务将自动跳过：{exc}'
+            await self._finish_task(db, task_id, 'failed', error_message)
+            return {
+                'success': False,
+                'task_id': task_id,
+                'config_name': config.name,
+                'error': error_message,
+                'suppress_notify': not marked_first,
+            }
         except (MyDriveError, BaiduRequestError, QuarkRequestError, ThunderRequestError) as exc:
             error_message = str(exc)
             await self._finish_task(db, task_id, 'failed', error_message)
@@ -206,6 +238,63 @@ class MyDriveSyncExecutor:
         if source_space.account_id is not None:
             account_keys.add(f'{source_space.provider}:{source_space.account_id}')
         return account_keys
+
+    async def _find_inactive_account(
+        self,
+        db: AsyncSession,
+        source_space: MyDriveSpace,
+        target_space: MyDriveSpace,
+        owner_id: int,
+    ) -> MyDriveAccount | None:
+        """查找同步实际使用的网盘账户中已失效的账户。"""
+        for account_id in get_effective_sync_account_ids(source_space, target_space):
+            account = await mydrive_account_dao.get(db, account_id, owner_id)
+            if account is not None and account.status != 'active':
+                return account
+        return None
+
+    async def _handle_auth_expired(
+        self,
+        db: AsyncSession,
+        source_space: MyDriveSpace,
+        target_space: MyDriveSpace,
+        owner_id: int,
+    ) -> tuple[bool, list[MyDriveAccount]]:
+        """
+        将认证失效的网盘账户原子标记为 expired。
+
+        :return: (是否由本次调用首次从 active 转为 expired, 本次被标记的账户列表)
+        """
+        effective_ids = get_effective_sync_account_ids(source_space, target_space)
+        expired_ids: list[int] = []
+        if len(effective_ids) == 1:
+            expired_ids = effective_ids
+        else:
+            from backend.app.mydrive.service.account_service import MyDriveAccountService
+
+            for account_id in effective_ids:
+                account = await mydrive_account_dao.get(db, account_id, owner_id)
+                if account is None:
+                    continue
+                try:
+                    await MyDriveAccountService._fetch_profile_raw(account.provider, account.credential)
+                except AccountAuthExpiredError:
+                    expired_ids.append(account_id)
+                except Exception:
+                    continue
+
+        if not expired_ids:
+            return True, []
+
+        marked_first = False
+        marked_accounts: list[MyDriveAccount] = []
+        for account_id in expired_ids:
+            if await mydrive_account_dao.mark_expired_if_active(db, account_id):
+                marked_first = True
+                account = await mydrive_account_dao.get(db, account_id, owner_id)
+                if account is not None:
+                    marked_accounts.append(account)
+        return marked_first, marked_accounts
 
     @staticmethod
     def _get_full_scan_interval(config_id: int) -> timedelta:

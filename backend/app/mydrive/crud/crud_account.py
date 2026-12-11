@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-from sqlalchemy import Select, select
+from sqlalchemy import Select, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy_crud_plus import CRUDPlus
 
@@ -72,6 +72,20 @@ class CRUDMyDriveAccount(CRUDPlus[MyDriveAccount]):
         """获取所有活跃网盘账户。"""
         stmt = select(self.model).where(self.model.status == 'active', self.model.deleted == 0)
         return list((await db.execute(stmt)).scalars().all())
+
+    async def mark_expired_if_active(self, db: AsyncSession, account_id: int) -> bool:
+        """
+        将仍处于活跃状态的账户原子标记为已失效。
+
+        通过条件更新避免并发任务在同一窗口内重复发送失效通知。
+        """
+        stmt = (
+            update(self.model)
+            .where(self.model.id == account_id, self.model.status == 'active', self.model.deleted == 0)
+            .values(status='expired')
+            .returning(self.model.id)
+        )
+        return (await db.execute(stmt)).scalar_one_or_none() is not None
 
 
 mydrive_account_dao: CRUDMyDriveAccount = CRUDMyDriveAccount(MyDriveAccount)

@@ -12,9 +12,12 @@ from typing import Any
 
 import httpx
 
-from backend.app.mydrive.service.metrics import observe_provider_request
+from backend.app.mydrive.service.filesystem.exceptions import AccountAuthExpiredError
 from backend.app.mydrive.service.filesystem.models import ShareLink
+from backend.app.mydrive.service.metrics import observe_provider_request
 from backend.common.log import log
+
+_BAIDU_AUTH_ERROR_CODES = {-6, 110}
 
 class BaiduRequestError(Exception):
     """百度网盘请求异常。"""
@@ -609,6 +612,8 @@ class BaiduRequest:
             except (TypeError, ValueError):
                 error_code = None
             message = str(payload.get('errmsg') or payload.get('error_msg') or '百度网盘请求失败')
+            if error_code in _BAIDU_AUTH_ERROR_CODES:
+                raise AccountAuthExpiredError(f'{message}，错误码：{raw_error_code}')
             raise BaiduRequestError(f'{message}，错误码：{raw_error_code}', error_code=error_code)
         return payload
 

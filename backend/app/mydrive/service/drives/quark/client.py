@@ -32,6 +32,7 @@ QUARK_SEMANTIC_ERRORS: dict[int | str, type[Exception]] = {
     41019: ShareExpiredError,
     41035: TransferBatchLimitError,
     401: AccountAuthExpiredError,
+    50051: AccountAuthExpiredError,
     403: ShareAccessDeniedError,
 }
 

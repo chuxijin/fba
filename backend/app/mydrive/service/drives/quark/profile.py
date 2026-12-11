@@ -29,8 +29,12 @@ async def get_quark_profile(cookie: str, client: QuarkRequest | None = None) -> 
     :return:
     """
     request_client = client or QuarkRequest(cookie)
-    member_response = await request_client.get_member_info()
-    account_response = await _get_account_safely(request_client)
+    try:
+        member_response = await request_client.get_member_info()
+        account_response = await _get_account_safely(request_client)
+    finally:
+        if client is None:
+            await request_client.aclose()
     account_data = account_response.get('data', {})
     member_data = member_response.get('data', {})
     external_account_id = _get_external_account_id(account_data, member_data, cookie)

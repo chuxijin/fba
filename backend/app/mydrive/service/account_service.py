@@ -8,6 +8,7 @@ from backend.app.mydrive.service.drives.baidu.client import BaiduRequestError
 from backend.app.mydrive.crud.crud_account import mydrive_account_dao
 from backend.app.mydrive.model.account import MyDriveAccount
 from backend.app.mydrive.service.drives.baidu.personal_space import BaiduPersonalSpace
+from backend.app.mydrive.service.filesystem.exceptions import AccountAuthExpiredError
 from backend.app.mydrive.service.filesystem.models import FileObject
 from backend.app.mydrive.schema.account import CreateMyDriveAccountParam, UpdateMyDriveAccountParam
 from backend.app.mydrive.service.drives.quark.client import QuarkRequestError
@@ -110,7 +111,24 @@ class MyDriveAccountService:
         :return:
         """
         account = await MyDriveAccountService.get(db, pk=pk, owner_id=owner_id)
-        return await mydrive_account_dao.update_model(db, account.id, obj)
+        values = obj.model_dump(exclude_unset=True)
+        if obj.credential is not None:
+            profile = await MyDriveAccountService._fetch_profile(account.provider, obj.credential)
+            values.update({
+                'username': profile.username,
+                'avatar_url': profile.avatar_url,
+                'quota': profile.quota,
+                'used': profile.used,
+                'vip_level': profile.vip_level,
+                'last_verified_at': timezone.now(),
+                'last_profile_synced_at': timezone.now(),
+            })
+            if account.provider == 'thunder':
+                values['credential'] = profile.credential
+            if obj.status is None:
+                # 更新有效凭证后自动恢复账户可用状态，解除同步熔断
+                values['status'] = 'active'
+        return await mydrive_account_dao.update_model(db, account.id, values)
 
     @staticmethod
     async def delete(db: AsyncSession, *, pk: int, owner_id: int) -> int:
@@ -173,7 +191,7 @@ class MyDriveAccountService:
     @staticmethod
     async def sync_active_profiles(db: AsyncSession) -> dict[str, object]:
         """
-        同步所有活跃网盘账户资料。
+        同步所有活跃网盘账户资料，识别认证失效账户并标记过期。
 
         :param db: 数据库会话
         :return:
@@ -181,19 +199,34 @@ class MyDriveAccountService:
         result: dict[str, object] = {
             'checked_accounts': 0,
             'refreshed_accounts': 0,
+            'expired_accounts_count': 0,
             'failed_accounts': 0,
+            'expired_accounts': [],
             'details': [],
         }
         accounts = await mydrive_account_dao.list_active_accounts(db)
         result['checked_accounts'] = len(accounts)
         details: list[dict[str, object]] = []
+        expired_accounts: list[dict[str, object]] = []
 
         for account in accounts:
             try:
-                profile = await MyDriveAccountService._fetch_profile(account.provider, account.credential)
+                profile = await MyDriveAccountService._fetch_profile_raw(account.provider, account.credential)
                 await MyDriveAccountService._save_profile(db, account, profile)
                 result['refreshed_accounts'] = int(result['refreshed_accounts']) + 1
                 details.append({'account_id': account.id, 'provider': account.provider, 'status': 'success'})
+            except AccountAuthExpiredError as exc:
+                await mydrive_account_dao.update_model(db, account.id, {'status': 'expired'})
+                result['expired_accounts_count'] = int(result['expired_accounts_count']) + 1
+                result['failed_accounts'] = int(result['failed_accounts']) + 1
+                expired_info: dict[str, object] = {
+                    'account_id': account.id,
+                    'display_name': account.display_name,
+                    'provider': account.provider,
+                    'reason': str(exc),
+                }
+                expired_accounts.append(expired_info)
+                details.append({**expired_info, 'status': 'expired'})
             except Exception as exc:
                 result['failed_accounts'] = int(result['failed_accounts']) + 1
                 details.append({
@@ -202,13 +235,22 @@ class MyDriveAccountService:
                     'status': 'failed',
                     'reason': str(exc),
                 })
+        result['expired_accounts'] = expired_accounts
         result['details'] = details
         return result
 
     @staticmethod
     async def _fetch_profile(provider: str, credential: dict):
+        """获取网盘账户资料（用于 HTTP 接口，将授权异常转换为 ForbiddenError）。"""
+        try:
+            return await MyDriveAccountService._fetch_profile_raw(provider, credential)
+        except AccountAuthExpiredError as exc:
+            raise errors.ForbiddenError(msg=str(exc)) from exc
+
+    @staticmethod
+    async def _fetch_profile_raw(provider: str, credential: dict):
         """
-        获取网盘账户资料。
+        获取网盘账户资料，保留底层 AccountAuthExpiredError 以便调用方区分授权失效与网络波动。
 
         :param provider: 网盘驱动标识
         :param credential: 账户凭证
@@ -222,7 +264,7 @@ class MyDriveAccountService:
 
         cookie = str(credential.get('cookie') or '').strip()
         if not cookie:
-            raise errors.ForbiddenError(msg='网盘账户缺少 Cookie 凭证')
+            raise AccountAuthExpiredError('网盘账户缺少 Cookie 凭证')
 
         if provider == 'quark':
             try:

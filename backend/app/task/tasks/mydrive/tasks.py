@@ -5,8 +5,13 @@ from typing import Any
 
 from croniter import croniter
 
+from backend.app.mydrive.crud.crud_account import mydrive_account_dao
+from backend.app.mydrive.crud.crud_space import mydrive_space_dao
 from backend.app.mydrive.crud.crud_sync import mydrive_sync_config_dao
+from backend.app.mydrive.model.account import MyDriveAccount
+from backend.app.mydrive.model.space import MyDriveSpace
 from backend.app.mydrive.service.sync.executor import mydrive_sync_executor
+from backend.app.mydrive.service.sync.policy import get_effective_sync_account_ids
 from backend.app.mydrive.service.sync_service import mydrive_sync_service
 from backend.app.task.celery import celery_app
 from backend.core.conf import settings
@@ -43,6 +48,8 @@ async def execute_mydrive_sync_task(task_id: int) -> dict[str, Any]:
         result = await mydrive_sync_executor.execute(db, task_id)
 
     if not result.get('success') and not result.get('cancelled'):
+        if result.get('suppress_notify'):
+            return _compact_success_result(result)
         notify_title, notify_content = _build_sync_failure_notification(result)
         raise MyDriveSyncTaskExecutionError(
             _build_sync_failure_message(result),
@@ -62,6 +69,8 @@ async def check_and_execute_mydrive_cron_tasks() -> dict[str, Any]:
     async with async_db_session() as db:
         configs = await mydrive_sync_config_dao.list_enabled_cron_configs(db)
         result['checked'] = len(configs)
+        space_cache: dict[tuple[int, int], MyDriveSpace | None] = {}
+        account_cache: dict[tuple[int, int], MyDriveAccount | None] = {}
         for config in configs:
             try:
                 if config.end_time is not None and current_time > config.end_time:
@@ -71,6 +80,17 @@ async def check_and_execute_mydrive_cron_tasks() -> dict[str, Any]:
                 if not _should_execute_now(config.cron or '', config.last_synced_at, current_time):
                     result['skipped'] += 1
                     result['details'].append({'config_id': config.id, 'status': 'skipped', 'reason': '未到执行时间'})
+                    continue
+                inactive_account = await _find_config_inactive_account(
+                    db, config, space_cache=space_cache, account_cache=account_cache
+                )
+                if inactive_account is not None:
+                    result['skipped'] += 1
+                    result['details'].append({
+                        'config_id': config.id,
+                        'status': 'skipped',
+                        'reason': f'网盘账户 {inactive_account.display_name}（ID:{inactive_account.id}）已失效',
+                    })
                     continue
                 task = await mydrive_sync_service.create_task(db, config_id=config.id, owner_id=config.owner_id)
                 await db.commit()
@@ -128,12 +148,66 @@ async def cleanup_mydrive_expired_local_shares() -> dict[str, Any]:
 
 @celery_app.task(name='mydrive:sync_active_account_profiles')
 async def sync_mydrive_active_account_profiles() -> dict[str, object]:
-    """同步 MyDrive 活跃账户资料。"""
+    """同步 MyDrive 活跃账户资料并在发现授权失效时发送告警通知。"""
     async with async_db_session.begin() as db:
         from backend.app.mydrive.service.account_service import mydrive_account_service
 
         result = await mydrive_account_service.sync_active_profiles(db)
-        return _compact_success_result(result)
+
+    expired_accounts = result.get('expired_accounts') or []
+    if isinstance(expired_accounts, list) and expired_accounts:
+        await _send_expired_accounts_notify(expired_accounts)
+    return _compact_success_result({key: value for key, value in result.items() if key != 'expired_accounts'})
+
+
+async def _find_config_inactive_account(
+    db: Any,
+    config: Any,
+    *,
+    space_cache: dict[tuple[int, int], MyDriveSpace | None],
+    account_cache: dict[tuple[int, int], MyDriveAccount | None],
+) -> MyDriveAccount | None:
+    """检查定时同步配置实际使用的网盘账户是否已失效（带局部缓存避免重复查询）。"""
+    source_key = (config.source_space_id, config.owner_id)
+    if source_key not in space_cache:
+        space_cache[source_key] = await mydrive_space_dao.get(db, config.source_space_id, config.owner_id)
+    target_key = (config.target_space_id, config.owner_id)
+    if target_key not in space_cache:
+        space_cache[target_key] = await mydrive_space_dao.get(db, config.target_space_id, config.owner_id)
+
+    source_space = space_cache[source_key]
+    target_space = space_cache[target_key]
+    if source_space is None or target_space is None:
+        return None
+
+    for account_id in get_effective_sync_account_ids(source_space, target_space):
+        acc_key = (account_id, config.owner_id)
+        if acc_key not in account_cache:
+            account_cache[acc_key] = await mydrive_account_dao.get(db, account_id, config.owner_id)
+        account = account_cache[acc_key]
+        if account is not None and account.status != 'active':
+            return account
+    return None
+
+
+async def _send_expired_accounts_notify(expired_accounts: list[dict[str, Any]]) -> None:
+    """汇总发送网盘账户授权失效的告警通知。"""
+    try:
+        from backend.plugin.notify.service.notify_service import notify_service
+
+        lines = [
+            f'账户：{item.get("display_name")}（ID:{item.get("account_id")}，{item.get("provider")}）\n原因：{item.get("reason")}'
+            for item in expired_accounts
+        ]
+        lines.append('关联定时同步任务已自动暂停，请及时更新 Cookie。')
+        await notify_service.send(
+            title=f'[{settings.MACHINE_ID}] 网盘账户授权失效（{len(expired_accounts)}个）',
+            content='\n'.join(lines),
+            options={'tags': '网盘账户|授权失效'},
+            source='celery_task',
+        )
+    except Exception:
+        pass
 
 
 def _compact_success_result(result: dict[str, Any]) -> dict[str, Any]:

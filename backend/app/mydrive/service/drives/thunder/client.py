@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from backend.app.mydrive.service.filesystem.exceptions import AccountAuthExpiredError
+
 
 class ThunderRequestError(Exception):
     """迅雷网盘请求异常。"""
@@ -202,6 +204,18 @@ class ThunderRequest:
             )
             response.raise_for_status()
             payload = response.json()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in {400, 401}:
+                try:
+                    err_payload = exc.response.json()
+                except ValueError:
+                    err_payload = {}
+                err_code = str(err_payload.get('error') or '')
+                if exc.response.status_code == 401 or err_code in {'invalid_grant', 'invalid_token', 'token_expired'}:
+                    raise AccountAuthExpiredError(
+                        str(err_payload.get('error_description') or '迅雷授权已失效，请重新绑定')
+                    ) from exc
+            raise ThunderRequestError(f'刷新迅雷授权失败: {exc}') from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise ThunderRequestError(f'刷新迅雷授权失败: {exc}') from exc
         access_token = str(payload.get('access_token') or '')
