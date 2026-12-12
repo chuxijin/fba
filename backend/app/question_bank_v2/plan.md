@@ -204,7 +204,7 @@ celery 生成后落对象存储，完成时发站内信带下载链接。PDF 走
 └─ 提交 → POST /{id}/reviews
 ```
 
-V1 页面已全部迁移到 V2：`custom-import.vue`、`recognition-preview.vue`、`review-single.vue` 均调用 V2 接口；V1 复盘模块本身已删除，归档说明见 `doc/archive/qbank-v1-wrong-review-retirement.md`。
+V1 页面已全部迁移到 V2：`custom-import.vue`、`recognition-preview.vue`、`review-single.vue` 均调用 V2 接口；V1 复盘模块本身已删除。
 
 「回顾错题模式」**不需要新页面** —— 就是 `createSession({source_type:'wrong'})`，复用现有 session 页。
 

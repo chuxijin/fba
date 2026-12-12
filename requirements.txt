@@ -733,7 +733,7 @@ rtoml==0.14.0
     # via fastapi-best-architecture
 secretstorage==3.5.0 ; sys_platform == 'linux'
     # via keyring
-serverchan-sdk==1.0.6
+serverchan-sdk==1.2.0
     # via fastapi-best-architecture
 shellingham==1.5.4
     # via typer

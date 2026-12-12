@@ -1463,7 +1463,7 @@ requires-dist = [
     { name = "redis", extras = ["hiredis"], specifier = ">=8.1.0" },
     { name = "requests", specifier = ">=2.32.4" },
     { name = "rtoml", specifier = ">=0.14.0" },
-    { name = "serverchan-sdk", specifier = ">=0.3.0" },
+    { name = "serverchan-sdk", specifier = ">=1.2.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.8" },
     { name = "sqlalchemy-crud-plus", specifier = ">=1.13.3" },
     { name = "sqlparse", specifier = ">=0.6.1" },
@@ -4353,16 +4353,16 @@ wheels = [
 [[package]]
 name = "pydantic-settings"
 version = "2.16.3"
-source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
 dependencies = [
     { name = "pydantic" },
     { name = "python-dotenv" },
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/59/28/227c843eedd29bd78e132e5aafa420d83154b10465c312f9c21ff2eaf77d/pydantic_settings-2.16.3.tar.gz", hash = "sha256:10e36f616623ebb586c05ca3d3cd22927146869db413d4f14c20c514442a1337", size = 311716, upload-time = "2026-11-13T11:18:30.102Z" }
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/59/28/227c843eedd29bd78e132e5aafa420d83154b10465c312f9c21ff2eaf77d/pydantic_settings-2.16.3.tar.gz", hash = "sha256:10e36f616623ebb586c05ca3d3cd22927146869db413d4f14c20c514442a1337" }
 wheels = [
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/4c/26/3e68379ca313b6aa58e11fbd8b28d5c6f1b9f4428d70222ba021a76797ec/pydantic_settings-2.16.3-py3-none-any.whl", hash = "sha256:d1db16a2d34006323a1b42c0640898da58adfbad7ec30baaa9e2b18aafc08999", size = 82679, upload-time = "2026-11-13T11:18:28.73Z" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/4c/26/3e68379ca313b6aa58e11fbd8b28d5c6f1b9f4428d70222ba021a76797ec/pydantic_settings-2.16.3-py3-none-any.whl", hash = "sha256:d1db16a2d34006323a1b42c0640898da58adfbad7ec30baaa9e2b18aafc08999" },
 ]
 
 [[package]]
@@ -5032,14 +5032,14 @@ wheels = [
 
 [[package]]
 name = "serverchan-sdk"
-version = "1.0.6"
+version = "1.2.0"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple" }
 dependencies = [
     { name = "requests" },
 ]
-sdist = { url = "https://mirrors.aliyun.com/pypi/packages/5b/ee/be5e6f23cedc1f583f6679324ee1afd2630507b574fb12169574afa404f2/serverchan_sdk-1.0.6.tar.gz", hash = "sha256:a79a8f0a0d4b83d8cabae4f6ca004338e404d4dbba9d9d935f27b15379cd502b" }
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/10/89/d2b96528b1c7418c2661cf435749f725d84fa446f0d68615b573b0a52d5d/serverchan_sdk-1.2.0.tar.gz", hash = "sha256:9bfb0139d57394cf0cc40dea6330d77ca66e3c3d2ae01db2f3526a26339e1332" }
 wheels = [
-    { url = "https://mirrors.aliyun.com/pypi/packages/cc/74/7673ff33a6a0ad580d99580f8e91daf42bf1717dbe951015f035cffa80d6/serverchan_sdk-1.0.6-py3-none-any.whl", hash = "sha256:c9715f2401f7a0cce8bd3aaba3a3a5f56e59dbc533c023c285c73a67d383b304" },
+    { url = "https://mirrors.aliyun.com/pypi/packages/d2/0d/f7058331090d00cbadbf0f3cb94143387ec761cfc8ce92c16a5b29b3c3d2/serverchan_sdk-1.2.0-py3-none-any.whl", hash = "sha256:9986333a9574b690964401ecf406675079c6b4f144433596f9d6da9311f73592" },
 ]
 
 [[package]]

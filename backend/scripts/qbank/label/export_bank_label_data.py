@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """按 bank_revision_id 从生产库导出「知识点标注」所需的数据包。
 
-产物与 prepare_extra_banks_data.py 同构，供 batch_label_all_banks.py / 子代理标注复用：
+产物供 batch_label_all_banks.py / 子代理标注复用：
     {
       "bank_name": ..., "bank_revision_id": ...,
       "section_mappings": [{bank_section_id, parent_subject_name, bank_section_name,
@@ -11,9 +11,9 @@
                      question_type, stem, option_data, explanation}]
     }
 
-与 prepare_extra_banks_data.py 的两点差异（都是为正确性）：
+相较早期的导出脚本，这里修正了两点（都是为正确性）：
 1. 参数化 --revision-id，不改动既有题库清单；
-2. **每题只取一条解析**（优先 is_default，其次最长）。原脚本用 LEFT JOIN 会把「每题多条解析」
+2. **每题只取一条解析**（优先 is_default，其次最长）。早期脚本用 LEFT JOIN 会把「每题多条解析」
    的题库按解析条数打重（米720 每题 2 条解析，会从 785 变 1570）。
 
 学科名映射：本题库的章节父节点是「模块三 习近平新时代中国特色社会主义思想概论」这类，

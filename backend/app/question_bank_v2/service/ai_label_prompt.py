@@ -1,7 +1,7 @@
 """AI 自动标注的 prompt 与规则常量。
 
 这里的东西以前硬编码在 `backend/scripts/qbank/label/qbank_autolabel_knowledge_points.py` 里，
-搬过来是为了让管理端页面能复用同一套规则。脚本保留原样作为对照工具。
+搬过来是为了让管理端页面能复用同一套规则（原脚本已于 2026-11 移除，需要时从 git 历史取回）。
 
 ⚠️ 改这里之前先读 `JEV_CRITERIA_HINTS` 下方的实测结论，那些不是拍脑袋写的。
 """

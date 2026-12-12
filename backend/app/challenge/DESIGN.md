@@ -301,8 +301,8 @@ uv run python backend/scripts/seed/configure_data_analysis_second_level.py --env
 
 建议每新增一关都写一个独立配置脚本，避免手工改数据库：
 
-- `backend/scripts/configure_data_analysis_third_level.py`
-- `backend/scripts/configure_data_analysis_fourth_level.py`
+- `backend/scripts/seed/configure_data_analysis_third_level.py`
+- `backend/scripts/seed/configure_data_analysis_fourth_level.py`
 
 脚本至少要明确：
 

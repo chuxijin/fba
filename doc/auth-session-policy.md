@@ -70,13 +70,3 @@ cd mini && pnpm test:api
 ```
 
 后端回归使用内存 Redis 替身与真实令牌签名/校验逻辑，覆盖同端替换、跨端共存、例外收紧、并发登录、刷新/退出竞争、旧版迁移、扫码及独立换票。
-
-### 本轮验证记录（2026-10-23）
-
-- 后端会话、公开接口鉴权与微信昵称回归：27 项通过；相关 Python 文件 Ruff 通过；认证路由与 OpenAPI Schema 可正常生成。
-- 插件与官网桥接：50 项通过；插件 TypeScript 检查通过。
-- 管理端 TypeScript 检查通过。定向 ESLint 需指定 `--parser-options '{"project":"./tsconfig.json"}'`，现有默认配置只匹配 `tsconfig.*.json`，未包含应用主配置。
-- 小程序 HTTP 回归：17 项通过；其余一项为既有接口样本清单滞后（实际 177 个导出，fixture 为 174 个），本次未增减小程序 API 导出。
-- 小程序全量类型检查仍报 `PageSkeleton.vue` 的 `vocabulary-home` 比较以及 Wot UI `useUpload.ts` 的类型错误。
-- 官网定向类型检查仍受申论组件 `AnnotationCompare.vue`、`MaterialTabsBar.vue` 的空值类型错误及现有 Volar 插件解析提示影响；BFF 服务端定向类型检查通过。
-- 本轮是本地代码、单元/契约验证；真实微信扫码与各端实际设备联调需在配套更新后验收。

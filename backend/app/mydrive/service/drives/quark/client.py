@@ -32,6 +32,7 @@ QUARK_SEMANTIC_ERRORS: dict[int | str, type[Exception]] = {
     41019: ShareExpiredError,
     41035: TransferBatchLimitError,
     401: AccountAuthExpiredError,
+    31004: AccountAuthExpiredError,
     50051: AccountAuthExpiredError,
     403: ShareAccessDeniedError,
 }
@@ -43,6 +44,7 @@ class QuarkRequest:
     _TASK_POLL_ATTEMPTS = 60
     _TASK_POLL_INTERVAL_SECONDS = 3
     _FILE_BATCH_SIZE = 50
+    _GET_RETRY_ATTEMPTS = 3
     _PAN_BASE_URL = 'https://pan.quark.cn'
     _DRIVE_BASE_URL = 'https://drive-pc.quark.cn/1/clouddrive'
     _SHARE_BASE_URL = 'https://drive-h.quark.cn/1/clouddrive'
@@ -560,29 +562,50 @@ class QuarkRequest:
         :param data: JSON 请求体
         :return:
         """
+        max_attempts = self._GET_RETRY_ATTEMPTS if method.upper() == 'GET' else 1
         start_time = time.perf_counter()
-        try:
-            response = await self._client.request(method, f'{base_url}{path}', params=params, json=data)
-            response.raise_for_status()
-            payload = response.json()
-        except httpx.HTTPStatusError as exc:
-            self._observe_request(method, path, 'error', start_time)
-            payload = _get_error_payload(exc.response)
-            error_code = payload.get('code')
-            error_message = str(payload.get('message') or f'夸克网盘请求失败（{method} {path}）')
-            log.warning(
-                '夸克网盘 HTTP 响应失败 method={} path={} status={} code={} message={}',
-                method,
-                path,
-                exc.response.status_code,
-                error_code,
-                error_message,
-            )
-            raise _build_quark_error(error_message, error_code) from exc
-        except (httpx.HTTPError, ValueError) as exc:
-            self._observe_request(method, path, 'error', start_time)
-            log.warning('夸克网盘请求失败 method={} path={} error={}', method, path, exc)
-            raise QuarkRequestError(f'夸克网盘请求失败（{method} {path}）') from exc
+        payload: Any = None
+        for attempt in range(max_attempts):
+            try:
+                response = await self._client.request(method, f'{base_url}{path}', params=params, json=data)
+                response.raise_for_status()
+                payload = response.json()
+                break
+            except httpx.HTTPStatusError as exc:
+                self._observe_request(method, path, 'error', start_time)
+                err_payload = _get_error_payload(exc.response)
+                error_code = err_payload.get('code')
+                error_message = str(err_payload.get('message') or f'夸克网盘请求失败（{method} {path}）')
+                log.warning(
+                    '夸克网盘 HTTP 响应失败 method={} path={} status={} code={} message={}',
+                    method,
+                    path,
+                    exc.response.status_code,
+                    error_code,
+                    error_message,
+                )
+                if exc.response.status_code == 401:
+                    raise AccountAuthExpiredError(error_message) from exc
+                raise _build_quark_error(error_message, error_code) from exc
+            except httpx.TransportError as exc:
+                err_detail = str(exc) or exc.__class__.__name__
+                if attempt < max_attempts - 1:
+                    log.warning(
+                        '夸克网盘 GET 请求瞬断重试 attempt={} method={} path={} error={}',
+                        attempt + 1,
+                        method,
+                        path,
+                        err_detail,
+                    )
+                    await asyncio.sleep(attempt + 1)
+                    continue
+                self._observe_request(method, path, 'error', start_time)
+                log.warning('夸克网盘请求失败 method={} path={} error={}', method, path, err_detail)
+                raise QuarkRequestError(f'夸克网盘请求失败（{method} {path}）: {err_detail}') from exc
+            except (httpx.HTTPError, ValueError) as exc:
+                self._observe_request(method, path, 'error', start_time)
+                log.warning('夸克网盘请求失败 method={} path={} error={}', method, path, str(exc) or exc.__class__.__name__)
+                raise QuarkRequestError(f'夸克网盘请求失败（{method} {path}）') from exc
 
         if not isinstance(payload, dict):
             self._observe_request(method, path, 'invalid_response', start_time)

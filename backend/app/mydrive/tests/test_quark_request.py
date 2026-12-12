@@ -9,7 +9,11 @@ import httpx
 import pytest
 
 from backend.app.mydrive.service.drives.quark.client import QuarkRequest, QuarkRequestError
-from backend.app.mydrive.service.filesystem.exceptions import ShareExpiredError, TransferBatchLimitError
+from backend.app.mydrive.service.filesystem.exceptions import (
+    AccountAuthExpiredError,
+    ShareExpiredError,
+    TransferBatchLimitError,
+)
 
 
 def test_quark_request_parses_cookie_when_creating_client() -> None:
@@ -231,3 +235,49 @@ def test_quark_file_operations_chunk_fids_into_batches_of_fifty() -> None:
     assert [(len(fids), len(toks)) for fids, toks in save_batches] == [(50, 50), (5, 5)]
     assert [fid for fids, _ in save_batches for fid in fids] == ids_55
     assert [tok for _, toks in save_batches for tok in toks] == tokens_55
+
+
+def test_quark_http_401_and_code_31004_map_to_auth_expired() -> None:
+    """夸克 HTTP 401 或业务码 31004 应准确识别为 AccountAuthExpiredError。"""
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        if 'status401' in str(request.url):
+            return httpx.Response(401, json={'code': 31004, 'message': 'token [st invalid,code:50051]'})
+        return httpx.Response(200, json={'code': 31004, 'message': 'token [st invalid]'})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
+    request = QuarkRequest('cookie=value', client=client)
+
+    with pytest.raises(AccountAuthExpiredError, match='31004|50051'):
+        asyncio.run(request._request('GET', 'https://drive-pc.quark.cn', '/status401', params={}))
+    with pytest.raises(AccountAuthExpiredError, match='token'):
+        asyncio.run(request._request('GET', 'https://drive-pc.quark.cn', '/code31004', params={}))
+    asyncio.run(client.aclose())
+
+
+def test_quark_get_retries_on_transport_error_while_post_does_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    """只读 GET 遇传输层瞬断应自动重试，而写操作 POST 不应重试以免重复执行。"""
+    get_calls = 0
+    post_calls = 0
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        nonlocal get_calls, post_calls
+        if request.method == 'GET':
+            get_calls += 1
+            if get_calls < 3:
+                raise httpx.ReadTimeout('', request=request)
+            return httpx.Response(200, json={'code': 0, 'data': {'list': []}, 'metadata': {'_total': 0}})
+        post_calls += 1
+        raise httpx.ReadTimeout('write timeout', request=request)
+
+    monkeypatch.setattr(asyncio, 'sleep', AsyncMock())
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
+    request = QuarkRequest('cookie=value', client=client)
+
+    files = asyncio.run(request.list_files('0'))
+    assert files == []
+    assert get_calls == 3
+
+    with pytest.raises(QuarkRequestError, match='POST /file/delete'):
+        asyncio.run(request.remove_files(['fid-1']))
+    assert post_calls == 1
+    asyncio.run(client.aclose())

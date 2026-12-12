@@ -1,6 +1,6 @@
 """AI 自动标注：把脚本的编排逻辑搬到这里，供管理端页面调用。
 
-原脚本：`backend/scripts/qbank/label/qbank_autolabel_knowledge_points.py`（保留作为对照工具）。
+原脚本：`backend/scripts/qbank/label/qbank_autolabel_knowledge_points.py`（2026-11 已移除，需要时从 git 历史取回）。
 
 ## 与脚本的行为差异
 
